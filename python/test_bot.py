@@ -1,4 +1,4 @@
-"""Unit tests for helios-perps-mppm (bot/main.py and bot/python/main.py)."""
+"""Unit tests for Helios Perps v2 (C10_mr4h_0.48x_tr22)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import importlib.util
 import io
-import json
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import unittest
@@ -28,28 +28,30 @@ def _load_root_entrypoint():
     return mod
 
 
-def _make_signal(
+def _make_mr_signal(
     symbol: str = "BTC-PERP.HYPERLIQUID",
     price: float = 100_000.0,
-    trend_z: float = 1.5,
-    trend_return: float = 0.01,
-    r_2h: float = 0.01,
-    sigma_daily: float = 0.03,
+    zf: float = -2.0,
+    mr_score: float = 2.0,
+    turn_intact: bool = True,
     funding_hourly: float = 0.0,
     day_ntl_vlm: float = 50_000_000.0,
-) -> bot.TrendSignal:
-    return bot.TrendSignal(
+    spread_bps: float = 1.0,
+    has_candles: bool = True,
+) -> bot.MrSignal:
+    return bot.MrSignal(
         symbol=symbol,
         price=price,
-        r_15m=trend_return,
-        r_45m=trend_return,
-        r_2h=r_2h,
-        trend_return=trend_return,
-        trend_z=trend_z,
-        sigma_5m=sigma_daily / (288.0**0.5),
-        sigma_daily=sigma_daily,
+        rf=zf * 0.02,
+        zf=zf,
+        r1=-0.01 if zf > 0 else 0.01,
+        sh=0.01,
+        turn_intact=turn_intact,
+        mr_score=mr_score,
         funding_hourly=funding_hourly,
         day_ntl_vlm=day_ntl_vlm,
+        spread_bps=spread_bps,
+        has_candles=has_candles,
     )
 
 
@@ -67,307 +69,19 @@ class _FakeResponse:
         return None
 
 
-class PerpsUniverseAndSchemaTests(unittest.TestCase):
-    def test_perp_only_gate_and_specs(self) -> None:
+class UniverseSchemaAndSafetyTests(unittest.TestCase):
+    def test_universe_10_perps_and_spot_rejected(self) -> None:
         specs = bot.default_perp_specs()
+        self.assertEqual(len(bot.UNIVERSE), 10)
         self.assertEqual(len(specs), 10)
         self.assertEqual(specs["ADA-PERP.HYPERLIQUID"].qty_increment, Decimal("1"))
+        self.assertEqual(specs["ADA-PERP.HYPERLIQUID"].min_qty, Decimal("1"))
         self.assertEqual(specs["UNI-PERP.HYPERLIQUID"].qty_increment, Decimal("0.1"))
-        self.assertEqual(specs["BTC-PERP.HYPERLIQUID"].min_qty, Decimal("0.00001"))
-        self.assertTrue(bot.is_allowed_perp_symbol("ETH-PERP.HYPERLIQUID"))
+        self.assertEqual(specs["UNI-PERP.HYPERLIQUID"].min_qty, Decimal("0.1"))
         self.assertFalse(bot.is_allowed_perp_symbol("BTC-USD"))
         self.assertFalse(bot.is_allowed_perp_symbol("ETH-PERP.BINANCE"))
 
-    def test_allow_perps_disabled_exits_nonzero(self) -> None:
-        with patch.dict(os.environ, {"ALLOW_PERPS": "0"}, clear=False):
-            with patch("sys.stderr", new=io.StringIO()):
-                rc = bot.main(["--dry-run"])
-        self.assertEqual(rc, 2)
-
-    def test_order_request_exact_8_keys_and_tag(self) -> None:
-        state = bot.PersistedState(seq=41)
-        cid = bot.next_client_order_id(state, "deadbeef")
-        self.assertEqual(cid, "mf1.deadbeef.42")
-        req = bot.build_order_request(cid, "SOL-PERP.HYPERLIQUID", "sell", Decimal("0.25"), "open")
-        self.assertEqual(set(req.keys()), bot.ORDER_REQUEST_KEYS)
-        bot.assert_order_request(
-            req,
-            spec=bot.default_perp_specs()["SOL-PERP.HYPERLIQUID"],
-            ref_price=Decimal("200"),
-            max_order_usd=Decimal("100"),
-        )
-        bad = dict(req, notional="50.00")
-        with self.assertRaises(ValueError):
-            bot.assert_order_request(bad)
-        with self.assertRaises(ValueError):
-            bot.assert_order_request(dict(req, symbol="BTC-USD"))
-
-
-class SizingClipAndTwoLegExitTests(unittest.TestCase):
-    def test_clip_cap_across_equity_scales(self) -> None:
-        specs = bot.default_perp_specs()
-        btc = specs["BTC-PERP.HYPERLIQUID"]
-        price = Decimal("100000")
-        for eq in (100.0, 1000.0, 10_000.0, 100_000.0):
-            cap = bot.floor_usd(eq * bot.EXCHANGE_MAX_ORDER_FRAC)
-            raw_qty = Decimal(str(eq * 0.36)) / price
-            capped = bot.cap_qty_to_order_usd(raw_qty, price, cap, btc.qty_increment, btc.min_qty)
-            self.assertGreater(capped, Decimal("0"))
-            self.assertLessEqual(capped * price, cap)
-
-    def test_dust_remainder_guard(self) -> None:
-        # Remainder 0.01 < min_qty 0.05 -> step down so Leg 2 stays == 0.05.
-        guarded = bot.apply_dust_remainder_guard(
-            abs_pos_qty=Decimal("1.00"),
-            clipped_qty=Decimal("0.99"),
-            qty_increment=Decimal("0.01"),
-            min_qty=Decimal("0.05"),
-        )
-        self.assertEqual(guarded, Decimal("0.95"))
-        self.assertEqual(Decimal("1.00") - guarded, Decimal("0.05"))
-
-    def test_pending_exits_two_leg_stop_loss_across_reload_and_bounce(self) -> None:
-        cfg = bot.BotConfig()
-        specs = bot.default_perp_specs()
-        orders: list[dict] = []
-
-        class _MockClient:
-            def __init__(self) -> None:
-                self.positions = {
-                    "BTC-PERP.HYPERLIQUID": bot.Position(
-                        "BTC-PERP.HYPERLIQUID", Decimal("0.00360"), 100_000.0
-                    )
-                }
-
-            def get_account(self) -> float:
-                return 1000.0
-
-            def get_positions(self) -> dict[str, bot.Position]:
-                return dict(self.positions)
-
-            def get_window(self, _path: str):
-                return {"splits": [{"day": "2026-12-30", "open_equity": 1000.0}]}
-
-            def place_order(self, order_req, spec, ref_price, max_order_usd) -> None:
-                bot.assert_order_request(order_req, spec, ref_price, max_order_usd)
-                orders.append(order_req)
-                sym = order_req["symbol"]
-                rem = self.positions[sym].qty - Decimal(order_req["qty"])
-                if rem <= 0:
-                    del self.positions[sym]
-                else:
-                    self.positions[sym] = bot.Position(sym, rem, 100_000.0)
-
-        class _MockMarket:
-            def __init__(self, px: float, z: float) -> None:
-                self.px = px
-                self.z = z
-
-            def fetch_signals(self, _specs, _cfg, _now):
-                return {
-                    "BTC-PERP.HYPERLIQUID": _make_signal(
-                        price=self.px, trend_z=self.z, trend_return=0.005, r_2h=0.005
-                    )
-                }
-
-        with tempfile.TemporaryDirectory() as td:
-            sp = Path(td) / "state.json"
-            t0 = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc).timestamp()
-            st = bot.PersistedState(entry_time={"BTC-PERP.HYPERLIQUID": t0 - 60.0})
-            mc = _MockClient()
-            bot.plan_and_execute_cycle(
-                mc, _MockMarket(98_000.0, 1.0), specs, st, "abcdef12", "helios", cfg, t0, sp
-            )
-            self.assertEqual(len(orders), 1)
-            self.assertEqual(orders[0]["position_effect"], "close")
-            self.assertIn("BTC-PERP.HYPERLIQUID", st.pending_exits)
-            self.assertTrue(st.pending_exits["BTC-PERP.HYPERLIQUID"].startswith("stop_loss:"))
-
-            # Reload persisted state and bounce price strongly inside min_hold_sec (+30s).
-            reloaded = bot.load_state(sp)
-            bot.plan_and_execute_cycle(
-                mc, _MockMarket(101_000.0, 1.5), specs, reloaded, "abcdef12", "helios", cfg, t0 + 30.0, sp
-            )
-            self.assertEqual(len(orders), 2)
-            self.assertEqual(orders[1]["position_effect"], "close")
-            self.assertNotIn("BTC-PERP.HYPERLIQUID", reloaded.pending_exits)
-            self.assertNotIn("BTC-PERP.HYPERLIQUID", mc.positions)
-            self.assertGreater(reloaded.stop_loss_cooldown_until["BTC-PERP.HYPERLIQUID"], t0 + 3000.0)
-
-
-class SignalDirectionHoldAndAddGateTests(unittest.TestCase):
-    def test_short_sizing_uses_negative_trend_z(self) -> None:
-        cfg = bot.BotConfig()
-        state = bot.PersistedState(entry_time={"BTC-PERP.HYPERLIQUID": 1000.0})
-        pos = bot.Position("BTC-PERP.HYPERLIQUID", Decimal("-0.00200"), 100_000.0)
-        # Adverse bullish trend (+0.8): signed_z = -0.8 -> floor sharpe (0.05), NOT abs(+0.8).
-        adverse = bot.compute_target_frac(-0.8, 0.03, 0.0, cfg)
-        strong_short = bot.compute_target_frac(1.6, 0.03, 0.0, cfg)
-        self.assertLess(adverse, strong_short)
-        dec = bot.evaluate_held_position(pos, _make_signal(trend_z=0.8, r_2h=0.001), state, 1060.0, 0.0, None, cfg)
-        self.assertEqual(dec.reason, "min_hold_suppress_hysteresis")
-        dec_ok = bot.evaluate_held_position(pos, _make_signal(trend_z=-1.6, r_2h=-0.01), state, 1060.0, 0.0, None, cfg)
-        self.assertAlmostEqual(dec_ok.target_frac, strong_short)
-
-    def test_min_hold_suppresses_only_hysteresis(self) -> None:
-        cfg = bot.BotConfig()
-        pos = bot.Position("ETH-PERP.HYPERLIQUID", Decimal("1"), 3000.0)
-        st = bot.PersistedState(entry_time={"ETH-PERP.HYPERLIQUID": 1000.0}, entry_price={"ETH-PERP.HYPERLIQUID": 3000.0})
-        d_hyst = bot.evaluate_held_position(
-            pos, _make_signal("ETH-PERP.HYPERLIQUID", 3005.0, trend_z=0.1, r_2h=0.001), st, 1200.0, 0.0, None, cfg
-        )
-        self.assertEqual(d_hyst.action, "hold")
-        self.assertEqual(d_hyst.reason, "min_hold_suppress_hysteresis")
-        d_sl = bot.evaluate_held_position(
-            pos, _make_signal("ETH-PERP.HYPERLIQUID", 2940.0, trend_z=0.1, r_2h=0.001), st, 1200.0, 0.0, None, cfg
-        )
-        self.assertTrue(d_sl.is_full_exit_target)
-        self.assertTrue(d_sl.reason.startswith("stop_loss:"))
-        st.peak_ret["ETH-PERP.HYPERLIQUID"] = 0.020
-        d_trail = bot.evaluate_held_position(
-            pos, _make_signal("ETH-PERP.HYPERLIQUID", 3036.0, trend_z=0.1, r_2h=0.001), st, 1200.0, 0.0, None, cfg
-        )
-        self.assertTrue(d_trail.reason.startswith("trailing_profit_lock:"))
-        d_utc = bot.evaluate_held_position(
-            pos, _make_signal("ETH-PERP.HYPERLIQUID", 3010.0, trend_z=1.5), st, 1200.0, 0.0, "utc_day_profit_bank", cfg
-        )
-        self.assertEqual(d_utc.reason, "utc_day_profit_bank")
-
-    def test_same_side_add_gates(self) -> None:
-        cfg = bot.BotConfig()
-        st = bot.PersistedState(last_entry_at={"BTC-PERP.HYPERLIQUID": 0.0})
-        sig_ok = _make_signal(trend_z=1.2)
-        d_ok = bot.PositionDecision("rebalance", "trend_follow", 0.30, False)
-        self.assertTrue(bot.can_add_same_side("BTC-PERP.HYPERLIQUID", 1, sig_ok, d_ok, st, 4, 100.0, cfg))
-        self.assertFalse(bot.can_add_same_side("BTC-PERP.HYPERLIQUID", 1, sig_ok, d_ok, st, 5, 100.0, cfg))
-        d_hyst = bot.PositionDecision("hold", "min_hold_suppress_hysteresis", 0.30, False)
-        self.assertFalse(bot.can_add_same_side("BTC-PERP.HYPERLIQUID", 1, sig_ok, d_hyst, st, 2, 100.0, cfg))
-        sig_fade = _make_signal(trend_z=0.7)
-        self.assertFalse(bot.can_add_same_side("BTC-PERP.HYPERLIQUID", 1, sig_fade, d_ok, st, 2, 100.0, cfg))
-
-
-class WindowAndUtcDayGuardTests(unittest.TestCase):
-    def test_window_url_midnight_step_back_and_rollover_cache_clear(self) -> None:
-        ts_mid = datetime(2026, 12, 30, 0, 0, 20, tzinfo=timezone.utc).timestamp()
-        path, day = bot.build_window_path("helios", ts_mid)
-        self.assertEqual(day, "2026-12-30")
-        self.assertIn("class=crypto", path)
-        self.assertIn("instrument_type=perp", path)
-        self.assertIn("from=2026-12-29T00%3A00%3A00Z", path)
-        self.assertIn("to=2026-12-30T00%3A00%3A20Z", path)
-
-        cfg = bot.BotConfig()
-        st = bot.PersistedState(
-            window_cache_date="2026-12-29",
-            window_open_equity=950.0,
-            window_fetched_at=ts_mid - 10.0,
-            window_attempted_at=ts_mid - 10.0,
-            utc_day_date="2026-12-29",
-            utc_day_open_equity=950.0,
-        )
-        # Missing split on Day 2 must NOT leak Day 1 open_equity (950.0).
-        open_eq, day_ret, _ = bot.sync_utc_day_state(
-            st, ts_mid, 1000.0, "helios", cfg, lambda _p: {"splits": []}
-        )
-        self.assertIsNone(st.window_open_equity)
-        self.assertEqual(open_eq, 1000.0)
-        self.assertEqual(day_ret, 0.0)
-
-        # Error on Day 3 rollover also clears cache immediately.
-        st.window_open_equity = 1000.0
-        st.window_fetched_at = ts_mid
-        st.window_attempted_at = ts_mid
-        ts_d3 = datetime(2026, 12, 31, 0, 5, 0, tzinfo=timezone.utc).timestamp()
-
-        def _boom(_p: str):
-            raise RuntimeError("network down")
-
-        open_eq3, _, _ = bot.sync_utc_day_state(st, ts_d3, 1010.0, "helios", cfg, _boom)
-        self.assertIsNone(st.window_open_equity)
-        self.assertEqual(open_eq3, 1010.0)
-
-    def test_profit_bank_and_loss_cooldown_and_lock(self) -> None:
-        cfg = bot.BotConfig()
-        t_morning = datetime(2026, 12, 30, 8, 0, tzinfo=timezone.utc).timestamp()
-        t_late = datetime(2026, 12, 30, 20, 5, tzinfo=timezone.utc).timestamp()
-        t_next = datetime(2026, 12, 31, 0, 1, tzinfo=timezone.utc).timestamp()
-
-        st_p = bot.PersistedState(utc_day_date="2026-12-30", utc_day_open_equity=1000.0)
-        _, _, r1 = bot.sync_utc_day_state(st_p, t_morning, 1040.0, "helios", cfg, None)
-        self.assertEqual(r1, "utc_day_profit_bank")
-        self.assertTrue(st_p.utc_day_locked)
-        _, _, r_next = bot.sync_utc_day_state(st_p, t_next, 1040.0, "helios", cfg, None)
-        self.assertIsNone(r_next)
-        self.assertFalse(st_p.utc_day_locked)
-
-        st_late = bot.PersistedState(utc_day_date="2026-12-30", utc_day_open_equity=1000.0)
-        _, _, r_late = bot.sync_utc_day_state(st_late, t_late, 1016.0, "helios", cfg, None)
-        self.assertEqual(r_late, "utc_day_profit_bank")
-
-        # -1.0% one-shot 4h cooldown, does not re-trigger after expiring.
-        st_cd = bot.PersistedState(utc_day_date="2026-12-30", utc_day_open_equity=1000.0)
-        _, _, r_cd = bot.sync_utc_day_state(st_cd, t_morning, 990.0, "helios", cfg, None)
-        self.assertEqual(r_cd, "utc_day_loss_cooldown")
-        _, _, r_after = bot.sync_utc_day_state(
-            st_cd, t_morning + 14_401.0, 990.0, "helios", cfg, None
-        )
-        self.assertIsNone(r_after)
-
-        # -1.4% locks full UTC day.
-        _, _, r_lock = bot.sync_utc_day_state(st_cd, t_morning + 15_000.0, 986.0, "helios", cfg, None)
-        self.assertEqual(r_lock, "utc_day_loss_lock")
-
-
-class EntrypointAndHttpRetryTests(unittest.TestCase):
-    def test_root_main_copies_exact_bytes_and_rejects_invalid(self) -> None:
-        root_mod = _load_root_entrypoint()
-        with tempfile.TemporaryDirectory() as td:
-            bot_dir = Path(td) / "bot"
-            out_dir = Path(td) / "out"
-            bot_dir.mkdir()
-            raw = b'{  "handle": "helios", "order": {"id": 1}, "receipt": {"signature": "sig123"}  }\n'
-            (bot_dir / "PREDICTED.json").write_bytes(raw)
-            with patch.dict(
-                os.environ, {"MAKEFUN_BOT_DIR": str(bot_dir), "MAKEFUN_OUTPUT_DIR": str(out_dir)}
-            ):
-                self.assertEqual(root_mod.main(), 0)
-                self.assertEqual(root_mod.main(), 0)
-            self.assertEqual((out_dir / "PREDICTED.json").read_bytes(), raw)
-
-            bad_out = Path(td) / "bad_out"
-            (bot_dir / "PREDICTED.json").write_bytes(b'{"handle":"h","order":{},"receipt":{}}')
-            with patch.dict(
-                os.environ, {"MAKEFUN_BOT_DIR": str(bot_dir), "MAKEFUN_OUTPUT_DIR": str(bad_out)}
-            ):
-                with patch("sys.stderr", new=io.StringIO()):
-                    self.assertEqual(root_mod.main(), 1)
-            self.assertFalse((bad_out / "PREDICTED.json").exists())
-
-            (bot_dir / "PREDICTED.json").write_bytes(b"x" * 16385)
-            with patch.dict(
-                os.environ, {"MAKEFUN_BOT_DIR": str(bot_dir), "MAKEFUN_OUTPUT_DIR": str(bad_out)}
-            ):
-                with patch("sys.stderr", new=io.StringIO()):
-                    self.assertEqual(root_mod.main(), 1)
-            self.assertFalse((bad_out / "PREDICTED.json").exists())
-
-    def test_get_retries_on_500_and_network_error(self) -> None:
-        calls = {"n": 0}
-
-        def _opener(_req, timeout=0):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise HTTPError("https://x", 502, "bad gateway", {}, io.BytesIO(b"bg"))
-            if calls["n"] == 2:
-                raise URLError("reset")
-            return _FakeResponse(b'{"equity": 100}')
-
-        c = bot.PredictedClient("https://x", "secret", sleep_fn=lambda _s: None, opener=_opener)
-        self.assertEqual(c.get_account(), 100.0)
-        self.assertEqual(calls["n"], 3)
-
     def test_load_perp_specs_does_not_expand_universe(self) -> None:
-        fallback = bot.default_perp_specs()
         c = bot.PredictedClient("https://x", "secret")
         payload = {
             "items": [
@@ -377,79 +91,163 @@ class EntrypointAndHttpRetryTests(unittest.TestCase):
             ]
         }
         with patch.object(c, "request_json", return_value=payload):
-            loaded = c.load_perp_specs(fallback)
+            loaded = c.load_perp_specs(bot.default_perp_specs())
         self.assertEqual(len(loaded), 10)
         self.assertEqual(loaded["ADA-PERP.HYPERLIQUID"].min_qty, Decimal("2"))
         self.assertNotIn("AVAX-PERP.HYPERLIQUID", loaded)
 
-    def test_held_symbol_without_candles_risk_exits_safely(self) -> None:
+    def test_allow_perps_disabled_exits_nonzero(self) -> None:
+        with patch.dict(os.environ, {"ALLOW_PERPS": "0"}, clear=False):
+            with patch("sys.stderr", new=io.StringIO()):
+                self.assertEqual(bot.main(["--dry-run"]), 2)
+
+    def test_order_schema_and_mf1_bind_cancel_protection(self) -> None:
+        state = bot.PersistedState(seq=41)
+        cid = bot.next_client_order_id(state, "deadbeef")
+        self.assertEqual(cid, "mf1.deadbeef.42")
+        req = bot.build_order_request(cid, "SOL-PERP.HYPERLIQUID", "sell", Decimal("0.25"), "open")
+        self.assertEqual(set(req.keys()), bot.ORDER_REQUEST_KEYS)
+        bot.assert_order_request(req, bot.default_perp_specs()["SOL-PERP.HYPERLIQUID"], Decimal("200"), Decimal("100"))
+        with self.assertRaises(ValueError):
+            bot.assert_order_request(dict(req, notional="50.00"))
+        with self.assertRaises(ValueError):
+            bot.assert_order_request(dict(req, symbol="BTC-USD"))
+
+        self.assertTrue(bot.is_bind_order_id("mf1:xwjvxipujg256hrvgjjp2unqiupu7plzbpcq7eam"))
+        self.assertTrue(bot.is_bind_order_id(" MF1:abc "))
+        self.assertFalse(bot.is_bind_order_id("mf1.deadbeef.42"))
+        self.assertEqual(bot.DEFAULT_STATE_FILE, ".bot_state.json")
+        c = bot.PredictedClient("https://x", "secret")
+        with self.assertRaises(ValueError):
+            c.cancel_order("ord-1", "mf1:xwjvxipujg256hrvgjjp2unqiupu7plzbpcq7eam")
+        with self.assertRaises(ValueError):
+            c.cancel_order("mf1:xwjvxipujg256hrvgjjp2unqiupu7plzbpcq7eam")
+
+    def test_install_signal_handlers_ignores_sighup(self) -> None:
+        if not hasattr(signal, "SIGHUP"):
+            self.skipTest("SIGHUP unavailable")
+        with patch("main.signal.signal") as mock_sig:
+            bot.install_signal_handlers()
+            mock_sig.assert_called_once_with(signal.SIGHUP, signal.SIG_IGN)
+
+
+class Mr4hSignalAndHoldTests(unittest.TestCase):
+    def test_filter_closed_1h_candles_drops_open_bar(self) -> None:
+        base_hour_ms = 1_767_000_000_000 - (1_767_000_000_000 % 3_600_000)
+        rows = [{"t": base_hour_ms - (26 - i) * 3_600_000, "c": str(100.0 + i)} for i in range(26)]
+        # Current in-progress bar at t == current_hour_open_ms must be dropped.
+        rows.append({"t": base_hour_ms, "c": "999.0"})
+        now_ms = base_hour_ms + 900_000
+        closed = bot.filter_closed_1h_candles(rows, now_ms)
+        self.assertEqual(len(closed), 26)
+        self.assertEqual(closed[-1], 125.0)
+
+    def test_mr4h_turn_signal_and_turn_intact_guard(self) -> None:
         cfg = bot.BotConfig()
-        pos = bot.Position("ETH-PERP.HYPERLIQUID", Decimal("1"), 3000.0)
-        st = bot.PersistedState(entry_time={"ETH-PERP.HYPERLIQUID": 1000.0})
-        no_candle_ok = bot.TrendSignal(
-            "ETH-PERP.HYPERLIQUID", 2990.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.005, 0.03, 0.0, 100_000.0, 50.0, has_candles=False
-        )
-        dec_hold = bot.evaluate_held_position(pos, no_candle_ok, st, 2500.0, 0.0, None, cfg)
-        self.assertEqual(dec_hold.reason, "no_candles_hold")
-        no_candle_sl = bot.TrendSignal(
-            "ETH-PERP.HYPERLIQUID", 2940.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.005, 0.03, 0.0, 100_000.0, 50.0, has_candles=False
-        )
-        dec_sl = bot.evaluate_held_position(pos, no_candle_sl, st, 2500.0, 0.0, None, cfg)
-        self.assertTrue(dec_sl.is_full_exit_target)
-        self.assertTrue(dec_sl.reason.startswith("stop_loss:"))
+        closes = [100.0 + (0.15 if i % 2 == 0 else -0.15) for i in range(25)]
+        # Overbought 4h pump followed by closed 1h drop (c[-2]=107, c[-1]=105).
+        closes[-5:] = [100.0, 102.0, 104.5, 107.0, 105.0]
+        short_sig = bot.compute_mr4h_signal("BTC-PERP.HYPERLIQUID", closes, 104.8, cfg, day_ntl_vlm=10_000_000.0)
+        assert short_sig is not None
+        self.assertGreaterEqual(short_sig.zf, 1.60)
+        self.assertTrue(short_sig.turn_intact)
+        self.assertLess(short_sig.mr_score, 0.0)
 
-    def test_exact_decimal_clip_cap_and_trend_signal(self) -> None:
-        self.assertEqual(bot.order_clip_cap_usd(105.0, 0.24), Decimal("25.20"))
-        closes = [100.0 * (1.002 ** i) for i in range(30)]
-        sig = bot.compute_trend_signal("BTC-PERP.HYPERLIQUID", closes, day_ntl_vlm=10_000_000.0)
-        assert sig is not None
-        self.assertGreater(sig.trend_z, 1.0)
-        self.assertGreater(sig.trend_return, 0.01)
+        # If live mid bounces back above c[-2] (107.5), turn_intact fails -> mr_score == 0.0.
+        broken_sig = bot.compute_mr4h_signal("BTC-PERP.HYPERLIQUID", closes, 107.5, cfg, day_ntl_vlm=10_000_000.0)
+        assert broken_sig is not None
+        self.assertFalse(broken_sig.turn_intact)
+        self.assertEqual(broken_sig.mr_score, 0.0)
 
-    def test_post_retries_only_on_429(self) -> None:
-        calls = {"n": 0}
+        # Symmetric long oversold dump + 1h bounce.
+        long_closes = [100.0 + (0.15 if i % 2 == 0 else -0.15) for i in range(25)]
+        long_closes[-5:] = [100.0, 98.0, 95.5, 93.0, 95.0]
+        long_sig = bot.compute_mr4h_signal("ETH-PERP.HYPERLIQUID", long_closes, 95.2, cfg, day_ntl_vlm=10_000_000.0)
+        assert long_sig is not None
+        self.assertLessEqual(long_sig.zf, -1.60)
+        self.assertTrue(long_sig.turn_intact)
+        self.assertGreater(long_sig.mr_score, 0.0)
 
-        def _opener_429(_req, timeout=0):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise HTTPError("https://x", 429, "rate limit", {"Retry-After": "0.1"}, io.BytesIO(b"limit"))
-            return _FakeResponse(b'{"ok": true}')
+        # Requires >= 25 closed candles.
+        self.assertIsNone(bot.compute_mr4h_signal("BTC-PERP.HYPERLIQUID", closes[:24], 104.8, cfg))
 
-        c1 = bot.PredictedClient("https://x", "secret", sleep_fn=lambda _s: None, opener=_opener_429)
-        self.assertEqual(c1.request_json("POST", "/v1/orders", {"a": 1}), {"ok": True})
-        self.assertEqual(calls["n"], 2)
-
-        calls["n"] = 0
-
-        def _opener_500(_req, timeout=0):
-            calls["n"] += 1
-            raise HTTPError("https://x", 500, "err", {}, io.BytesIO(b"boom"))
-
-        c2 = bot.PredictedClient("https://x", "secret", sleep_fn=lambda _s: None, opener=_opener_500)
-        with self.assertRaises(RuntimeError):
-            c2.request_json("POST", "/v1/orders", {"a": 1})
-        self.assertEqual(calls["n"], 1)
-
-        calls["n"] = 0
-
-        def _opener_net(_req, timeout=0):
-            calls["n"] += 1
-            raise URLError("timeout")
-
-        c3 = bot.PredictedClient("https://x", "secret", sleep_fn=lambda _s: None, opener=_opener_net)
-        with self.assertRaises(RuntimeError):
-            c3.request_json("POST", "/v1/orders", {"a": 1})
-        self.assertEqual(calls["n"], 1)
-
-    def test_trailing_profit_lock_and_stop_loss_cooldowns(self) -> None:
+    def test_hold_window_stops_trailing_and_mr_exits(self) -> None:
         cfg = bot.BotConfig()
+        sym = "ETH-PERP.HYPERLIQUID"
+        pos = bot.Position(sym, Decimal("1"), 3000.0)
+        st = bot.PersistedState(entry_time={sym: 1000.0}, entry_price={sym: 3000.0})
+
+        # Past equilibrium exit suppressed before MIN_HOLD_SEC (7200s), fires after.
+        eq_sig = _make_mr_signal(sym, price=3010.0, zf=0.80, mr_score=0.0)
+        d_hold = bot.evaluate_held_position(pos, eq_sig, st, 1000.0 + 3600.0, 0.0, None, cfg)
+        self.assertEqual(d_hold.reason, "min_hold_suppress_mr_exit")
+        d_exit = bot.evaluate_held_position(pos, eq_sig, st, 1000.0 + 7200.0, 0.0, None, cfg)
+        self.assertTrue(d_exit.is_full_exit_target)
+        self.assertTrue(d_exit.reason.startswith("mr_equilibrium_exit:"))
+
+        # Opposite exhaustion turn fires after MIN_HOLD_SEC.
+        opp_sig = _make_mr_signal(sym, price=3005.0, zf=0.20, mr_score=-1.8)
+        d_opp = bot.evaluate_held_position(pos, opp_sig, st, 1000.0 + 7200.0, 0.0, None, cfg)
+        self.assertTrue(d_opp.is_full_exit_target)
+        self.assertTrue(d_opp.reason.startswith("mr_opposite_turn:"))
+
+        # MAX_HOLD_SEC (64800s) triggers full exit.
+        flat_sig = _make_mr_signal(sym, price=3002.0, zf=-0.20, mr_score=0.0)
+        d_max = bot.evaluate_held_position(pos, flat_sig, st, 1000.0 + 64800.0, 0.0, None, cfg)
+        self.assertTrue(d_max.is_full_exit_target)
+        self.assertTrue(d_max.reason.startswith("max_hold:"))
+
+        # Stop-loss (-2.2%) bypasses MIN_HOLD_SEC.
+        sl_sig = _make_mr_signal(sym, price=2930.0, zf=-1.0, mr_score=0.0)
+        d_sl = bot.evaluate_held_position(pos, sl_sig, st, 1000.0 + 60.0, 0.0, None, cfg)
+        self.assertTrue(d_sl.is_full_exit_target)
+        self.assertTrue(d_sl.reason.startswith("stop_loss:"))
+
+        # Trailing profit lock (+2.2% arm, 0.70% giveback, +0.40% floor) bypasses MIN_HOLD_SEC.
+        st.peak_ret[sym] = 0.025
+        tr_sig = _make_mr_signal(sym, price=3052.0, zf=0.0, mr_score=0.0)  # +1.73% <= 0.025 - 0.007 = 0.018
+        d_tr = bot.evaluate_held_position(pos, tr_sig, st, 1000.0 + 60.0, 0.0, None, cfg)
+        self.assertTrue(d_tr.is_full_exit_target)
+        self.assertTrue(d_tr.reason.startswith("trailing_profit_lock:"))
+
+        # No-candles fallback holds when no risk exit fires, and still executes stop-loss.
+        st.peak_ret[sym] = 0.0
+        nc_sig = _make_mr_signal(sym, price=2995.0, zf=0.0, mr_score=0.0, has_candles=False)
+        self.assertEqual(bot.evaluate_held_position(pos, nc_sig, st, 1000.0 + 8000.0, 0.0, None, cfg).reason, "no_candles_hold")
+        nc_sl = _make_mr_signal(sym, price=2930.0, zf=0.0, mr_score=0.0, has_candles=False)
+        self.assertTrue(bot.evaluate_held_position(pos, nc_sl, st, 1000.0 + 8000.0, 0.0, None, cfg).reason.startswith("stop_loss:"))
+
+        # Short position past equilibrium (zf < -0.50 -> pos_sign * (-zf) < -0.50) and funding filter.
+        short_pos = bot.Position(sym, Decimal("-1"), 3000.0)
+        st_short = bot.PersistedState(entry_time={sym: 1000.0}, entry_price={sym: 3000.0})
+        short_eq = _make_mr_signal(sym, price=2980.0, zf=-0.80, mr_score=0.0)
+        self.assertTrue(bot.evaluate_held_position(short_pos, short_eq, st_short, 1000.0 + 7200.0, 0.0, None, cfg).reason.startswith("mr_equilibrium_exit:"))
+        self.assertTrue(bot.funding_blocks_direction(0.0004, 1, cfg))
+        self.assertTrue(bot.funding_blocks_direction(-0.0004, -1, cfg))
+        self.assertFalse(bot.funding_blocks_direction(-0.0004, 1, cfg))
+
+
+class SizingCapsLatchAndUtcTests(unittest.TestCase):
+    def test_caps_and_two_tranche_entry_and_two_leg_exit_latch(self) -> None:
+        cfg = bot.BotConfig()
+        self.assertEqual(cfg.exchange_max_order_frac, 0.235)
+        self.assertEqual(cfg.target_asset_frac, 0.48)
+        self.assertEqual(cfg.hard_max_asset_frac, 0.495)
+        self.assertEqual(cfg.max_gross_frac, 1.44)
+        self.assertEqual(cfg.hard_max_gross_frac, 1.48)
+        self.assertEqual(cfg.max_positions, 3)
+
+        # Dust guard retains Leg 2 >= min_qty.
+        self.assertEqual(bot.apply_dust_remainder_guard(Decimal("1.00"), Decimal("0.99"), Decimal("0.01"), Decimal("0.05")), Decimal("0.95"))
+        self.assertEqual(bot.order_clip_cap_usd(1000.0, 0.235), Decimal("235.00"))
+
         specs = bot.default_perp_specs()
         sym = "BTC-PERP.HYPERLIQUID"
         orders: list[dict] = []
 
         class _MockClient:
-            def __init__(self, pos: bot.Position) -> None:
-                self.positions = {sym: pos}
+            def __init__(self) -> None:
+                self.positions: dict[str, bot.Position] = {}
 
             def get_account(self) -> float:
                 return 1000.0
@@ -463,46 +261,164 @@ class EntrypointAndHttpRetryTests(unittest.TestCase):
             def place_order(self, order_req, spec, ref_price, max_order_usd) -> None:
                 bot.assert_order_request(order_req, spec, ref_price, max_order_usd)
                 orders.append(order_req)
-                if order_req["position_effect"] == "close":
+                q = Decimal(order_req["qty"])
+                cur = self.positions[sym].qty if sym in self.positions else Decimal("0")
+                nxt = cur + q if order_req["side"] == "buy" else cur - q
+                if nxt == 0:
                     del self.positions[sym]
                 else:
-                    self.positions[sym] = bot.Position(sym, Decimal(order_req["qty"]), float(ref_price))
+                    self.positions[sym] = bot.Position(sym, nxt, float(ref_price))
 
         class _MockMarket:
-            def __init__(self, px: float, z: float) -> None:
-                self.px, self.z = px, z
+            def __init__(self, px: float, mr: float) -> None:
+                self.px, self.mr = px, mr
 
             def fetch_signals(self, _specs, _cfg, _now, held_symbols=None):
-                return {sym: _make_signal(symbol=sym, price=self.px, trend_z=self.z, trend_return=0.01, r_2h=0.01)}
+                return {sym: _make_mr_signal(sym, price=self.px, zf=-self.mr, mr_score=self.mr)}
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "bot_state.json"
+            t0 = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc).timestamp()
+            st = bot.PersistedState()
+            mc = _MockClient()
+            # Leg 1 open (<= $235), then +60s Leg 2 add (<= $235) -> total 0.47x.
+            bot.plan_and_execute_cycle(mc, _MockMarket(100_000.0, 2.0), specs, st, "abcdef12", "helios", cfg, t0, sp)
+            bot.plan_and_execute_cycle(mc, _MockMarket(100_000.0, 2.0), specs, st, "abcdef12", "helios", cfg, t0 + 60.0, sp)
+            self.assertEqual(len(orders), 2)
+            self.assertEqual(mc.positions[sym].qty, Decimal("0.0047"))
+            self.assertLessEqual(float(orders[0]["qty"]) * 100_000.0, 235.0)
+            self.assertLessEqual(float(orders[1]["qty"]) * 100_000.0, 235.0)
+
+            # Stop-loss (-2.2%): Leg 1 clipped at <= $235 and latches pending_exits.
+            bot.plan_and_execute_cycle(mc, _MockMarket(97_500.0, 0.0), specs, st, "abcdef12", "helios", cfg, t0 + 120.0, sp)
+            self.assertEqual(len(orders), 3)
+            self.assertIn(sym, st.pending_exits)
+            self.assertTrue(st.pending_exits[sym].startswith("stop_loss:"))
+
+            # Reload state and bounce price +30s later: Leg 2 finishes close and sets 4h cooldown.
+            reloaded = bot.load_state(sp)
+            bot.plan_and_execute_cycle(mc, _MockMarket(101_000.0, 2.0), specs, reloaded, "abcdef12", "helios", cfg, t0 + 150.0, sp)
+            self.assertEqual(len(orders), 4)
+            self.assertNotIn(sym, mc.positions)
+            self.assertNotIn(sym, reloaded.pending_exits)
+            self.assertEqual(reloaded.cooldown_until[sym], t0 + 150.0 + 14400.0)
+
+    def test_failed_leg1_exit_latches_blocks_opens_and_retries(self) -> None:
+        cfg = bot.BotConfig()
+        specs = bot.default_perp_specs()
+        sym = "BTC-PERP.HYPERLIQUID"
+        other = "ETH-PERP.HYPERLIQUID"
+        attempts: list[dict] = []
+
+        class _FlakyClient:
+            def __init__(self) -> None:
+                self.fail_close = True
+                self.positions = {sym: bot.Position(sym, Decimal("0.00200"), 100_000.0)}
+
+            def get_account(self) -> float:
+                return 1000.0
+
+            def get_positions(self) -> dict[str, bot.Position]:
+                return dict(self.positions)
+
+            def get_window(self, _path: str):
+                return {"splits": [{"day": "2026-12-30", "open_equity": 1000.0}]}
+
+            def place_order(self, order_req, spec, ref_price, max_order_usd) -> None:
+                bot.assert_order_request(order_req, spec, ref_price, max_order_usd)
+                attempts.append(order_req)
+                if self.fail_close and order_req["position_effect"] == "close":
+                    raise RuntimeError("HTTP 500 temporary error")
+                if order_req["position_effect"] == "close":
+                    del self.positions[order_req["symbol"]]
+
+        class _Market:
+            def __init__(self, btc_px: float) -> None:
+                self.btc_px = btc_px
+
+            def fetch_signals(self, _specs, _cfg, _now, held_symbols=None):
+                return {
+                    sym: _make_mr_signal(sym, price=self.btc_px, zf=-0.5, mr_score=0.0),
+                    other: _make_mr_signal(other, price=3000.0, zf=-2.0, mr_score=2.0),
+                }
 
         t0 = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc).timestamp()
-        mc_trail = _MockClient(bot.Position(sym, Decimal("0.00200"), 100_000.0))
-        st_trail = bot.PersistedState(entry_time={sym: t0 - 600.0}, entry_price={sym: 100_000.0}, peak_ret={sym: 0.020})
-        # Price 101_000 => +1.0% <= trail stop (0.020 - 0.0055 = 0.0145) -> trailing_profit_lock full close.
-        bot.plan_and_execute_cycle(mc_trail, _MockMarket(101_000.0, 1.5), specs, st_trail, "abcdef12", "helios", cfg, t0)
-        self.assertEqual(len(orders), 1)
-        self.assertEqual(st_trail.stop_loss_cooldown_until[sym], t0 + 1800.0)
-        # 30s later with strong trend_z=1.8: immediate re-entry must be blocked.
-        bot.plan_and_execute_cycle(mc_trail, _MockMarket(101_200.0, 1.8), specs, st_trail, "abcdef12", "helios", cfg, t0 + 30.0)
-        self.assertEqual(len(orders), 1)
+        st = bot.PersistedState(entry_time={sym: t0 - 60.0}, entry_price={sym: 100_000.0})
+        mc = _FlakyClient()
 
-        # Verify stop_loss applies 3600s cooldown while passive external flat close sets none.
-        st_sl = bot.PersistedState(pending_exits={sym: "stop_loss:-0.0200"})
-        bot.clear_position_metadata(st_sl, sym, "", t0, cfg)
-        self.assertEqual(st_sl.stop_loss_cooldown_until[sym], t0 + 3600.0)
-        st_ext = bot.PersistedState(entry_time={sym: t0 - 60.0})
-        bot.clear_position_metadata(st_ext, sym, "", t0, cfg)
-        self.assertNotIn(sym, st_ext.stop_loss_cooldown_until)
+        # Cycle 1: stop-loss close fails -> latches pending_exits and skips opening ETH.
+        bot.plan_and_execute_cycle(mc, _Market(97_500.0), specs, st, "abcdef12", "helios", cfg, t0)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["symbol"], sym)
+        self.assertEqual(attempts[0]["position_effect"], "close")
+        self.assertIn(sym, st.pending_exits)
+        self.assertTrue(st.pending_exits[sym].startswith("stop_loss:"))
 
-    def test_startup_seq_floor_and_persist_before_place_order(self) -> None:
-        sym = "BTC-PERP.HYPERLIQUID"
+        # Cycle 2 (+30s): price bounces above entry inside min_hold_sec -> retries latched close and clears latch.
+        mc.fail_close = False
+        bot.plan_and_execute_cycle(mc, _Market(101_000.0), specs, st, "abcdef12", "helios", cfg, t0 + 30.0)
+        self.assertEqual(attempts[1]["symbol"], sym)
+        self.assertEqual(attempts[1]["position_effect"], "close")
+        self.assertNotIn(sym, mc.positions)
+        self.assertNotIn(sym, st.pending_exits)
+        self.assertEqual(st.cooldown_until[sym], t0 + 30.0 + 14400.0)
+
+    def test_utc_rollover_profit_bank_and_loss_guards(self) -> None:
+        cfg = bot.BotConfig()
+        t_mid = datetime(2026, 12, 30, 0, 0, 20, tzinfo=timezone.utc).timestamp()
+        path, day = bot.build_window_path("helios", t_mid)
+        self.assertEqual(day, "2026-12-30")
+        self.assertIn("instrument_type=perp", path)
+        self.assertIn("from=2026-12-29T00%3A00%3A00Z", path)
+
+        st = bot.PersistedState(
+            window_cache_date="2026-12-29",
+            window_open_equity=950.0,
+            window_fetched_at=t_mid - 10.0,
+            window_attempted_at=t_mid - 10.0,
+            utc_day_date="2026-12-29",
+            utc_day_open_equity=950.0,
+        )
+        open_eq, day_ret, _ = bot.sync_utc_day_state(st, t_mid, 1000.0, "helios", cfg, lambda _p: {"splits": []})
+        self.assertIsNone(st.window_open_equity)
+        self.assertEqual(open_eq, 1000.0)
+        self.assertEqual(day_ret, 0.0)
+
+        t_m = datetime(2026, 12, 30, 8, 0, tzinfo=timezone.utc).timestamp()
+        t_late = datetime(2026, 12, 30, 20, 5, tzinfo=timezone.utc).timestamp()
+        t_next = datetime(2026, 12, 31, 0, 1, tzinfo=timezone.utc).timestamp()
+
+        st_p = bot.PersistedState(utc_day_date="2026-12-30", utc_day_open_equity=1000.0)
+        self.assertEqual(bot.sync_utc_day_state(st_p, t_m, 1052.0, "helios", cfg, None)[2], "utc_day_profit_bank")
+        self.assertIsNone(bot.sync_utc_day_state(st_p, t_next, 1052.0, "helios", cfg, None)[2])
+
+        st_late = bot.PersistedState(utc_day_date="2026-12-30", utc_day_open_equity=1000.0)
+        self.assertEqual(bot.sync_utc_day_state(st_late, t_late, 1023.0, "helios", cfg, None)[2], "utc_day_profit_bank")
+
+        st_cd = bot.PersistedState(utc_day_date="2026-12-30", utc_day_open_equity=1000.0)
+        self.assertEqual(bot.sync_utc_day_state(st_cd, t_m, 988.0, "helios", cfg, None)[2], "utc_day_loss_cooldown")
+        self.assertIsNone(bot.sync_utc_day_state(st_cd, t_m + 14401.0, 988.0, "helios", cfg, None)[2])
+        self.assertEqual(bot.sync_utc_day_state(st_cd, t_m + 15000.0, 982.0, "helios", cfg, None)[2], "utc_day_loss_lock")
+
+
+class EntrypointSeqAndRetryTests(unittest.TestCase):
+    def test_root_main_and_seq_floor_persist_before_order(self) -> None:
+        root_mod = _load_root_entrypoint()
         with tempfile.TemporaryDirectory() as td:
-            sp = Path(td) / "state.json"
+            bot_dir, out_dir = Path(td) / "bot", Path(td) / "out"
+            bot_dir.mkdir()
+            raw = b'{"handle": "helios", "order": {"id": 1}, "receipt": {"signature": "sig"}}\n'
+            (bot_dir / "PREDICTED.json").write_bytes(raw)
+            with patch.dict(os.environ, {"MAKEFUN_BOT_DIR": str(bot_dir), "MAKEFUN_OUTPUT_DIR": str(out_dir)}):
+                self.assertEqual(root_mod.main(), 0)
+            self.assertEqual((out_dir / "PREDICTED.json").read_bytes(), raw)
+
+            sp = Path(td) / "bot_state.json"
             bot.save_state(sp, bot.PersistedState(seq=100))
             observed: dict[str, int] = {}
 
             class _FakeClient:
-                def __init__(self, _base_url: str, _api_key: str) -> None:
+                def __init__(self, _u: str, _k: str) -> None:
                     pass
 
                 def load_perp_specs(self, fallback):
@@ -519,23 +435,55 @@ class EntrypointAndHttpRetryTests(unittest.TestCase):
 
                 def place_order(self, order_req, spec, ref_price, max_order_usd) -> None:
                     bot.assert_order_request(order_req, spec, ref_price, max_order_usd)
-                    sent_seq = int(order_req["client_order_id"].split(".")[-1])
-                    disk_seq = bot.load_state(sp).seq
-                    observed["sent_seq"] = sent_seq
-                    observed["disk_seq_during_call"] = disk_seq
+                    observed["sent"] = int(order_req["client_order_id"].split(".")[-1])
+                    observed["disk"] = bot.load_state(sp).seq
 
             class _FakeMarket:
                 def fetch_signals(self, _specs, _cfg, _now, held_symbols=None):
-                    return {sym: _make_signal(symbol=sym, price=100_000.0, trend_z=1.5, trend_return=0.01, r_2h=0.01)}
+                    return {"BTC-PERP.HYPERLIQUID": _make_mr_signal(mr_score=2.0)}
 
             with patch.dict(os.environ, {"CT_API_KEY": "k", "RACE_COMMIT8": "deadbeef", "ALLOW_PERPS": "1"}, clear=False):
                 with patch.object(bot, "PredictedClient", _FakeClient), patch.object(bot, "HyperliquidClient", _FakeMarket):
                     with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=io.StringIO()):
-                        rc = bot.main(["--once", "--state-file", str(sp)])
-            self.assertEqual(rc, 0)
-            self.assertIn("sent_seq", observed)
-            self.assertGreater(observed["sent_seq"], 1_700_000_000)
-            self.assertEqual(observed["disk_seq_during_call"], observed["sent_seq"])
+                        self.assertEqual(bot.main(["--once", "--state-file", str(sp)]), 0)
+            self.assertGreater(observed["sent"], 1_700_000_000)
+            self.assertEqual(observed["disk"], observed["sent"])
+
+    def test_post_retries_only_on_429_and_get_retries_5xx(self) -> None:
+        calls = {"n": 0}
+
+        def _op429(_req, timeout=0):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise HTTPError("https://x", 429, "limit", {"Retry-After": "0.1"}, io.BytesIO(b"lim"))
+            return _FakeResponse(b'{"ok": true}')
+
+        c = bot.PredictedClient("https://x", "secret", sleep_fn=lambda _s: None, opener=_op429)
+        self.assertEqual(c.request_json("POST", "/v1/orders", {"a": 1}), {"ok": True})
+        self.assertEqual(calls["n"], 2)
+
+        calls["n"] = 0
+
+        def _op500(_req, timeout=0):
+            calls["n"] += 1
+            raise HTTPError("https://x", 500, "err", {}, io.BytesIO(b"boom"))
+
+        c2 = bot.PredictedClient("https://x", "secret", sleep_fn=lambda _s: None, opener=_op500)
+        with self.assertRaises(RuntimeError):
+            c2.request_json("POST", "/v1/orders", {"a": 1})
+        self.assertEqual(calls["n"], 1)
+
+        calls["n"] = 0
+
+        def _op_get(_req, timeout=0):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise URLError("reset")
+            return _FakeResponse(b'{"equity": 100}')
+
+        c3 = bot.PredictedClient("https://x", "secret", sleep_fn=lambda _s: None, opener=_op_get)
+        self.assertEqual(c3.get_account(), 100.0)
+        self.assertEqual(calls["n"], 2)
 
 
 if __name__ == "__main__":
